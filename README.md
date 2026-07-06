@@ -67,63 +67,6 @@ make clean         # remove all build output
 
 Override `LAMBDA_GOARCH` if your real Lambda arch differs from your machine (e.g. `make lambdas LAMBDA_GOARCH=amd64`).
 
-## Releases
-
-Releases are published to GitHub Releases automatically when a version tag is pushed:
-
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-The [release workflow](.github/workflows/release.yml) runs [GoReleaser](https://goreleaser.com) and publishes:
-
-| Artifact | Description |
-|---|---|
-| `CloudReaper-Alerts_cloudreaper_<version>_<os>_<arch>.tar.gz` | Installer/operator CLI — Linux / macOS / Windows, amd64 + arm64 |
-| `CloudReaper-Alerts_detector_<version>_<os>_<arch>.tar.gz` | Standalone detector CLI — same platforms |
-| `CloudReaper-Alerts_sender_<version>_<os>_<arch>.tar.gz` | Legacy sender CLI — same platforms |
-| `CloudReaper-Alerts_scanner_lambda_<version>_linux_<arch>.zip` | Scheduled scanner Lambda zip — used by `cloudreaper install` |
-| `CloudReaper-Alerts_notifier_lambda_<version>_linux_<arch>.zip` | Notifier Lambda zip — used by `cloudreaper install` and legacy Terraform |
-| `CloudReaper-Alerts_reactor_lambda_<version>_linux_<arch>.zip` | Reactor Lambda zip — used by `cloudreaper install` and `var.reactor_zip` |
-| `checksums.txt` | SHA256 checksums for all artifacts |
-
-## Running locally
-
-Requires Docker, Terraform, and Go.
-
-```bash
-# Optional: real Slack delivery (otherwise placeholders are used)
-export SLACK_BOT_TOKEN=xoxb-...
-export SLACK_CHANNEL_ID=C0123ABCD
-
-# Full demo: Floci → terraform apply → detect → (if orphans) send alert
-bash scripts/run_local.sh
-
-# Provision + detect, but don't actually POST the alert:
-bash scripts/run_local.sh --dry-run
-```
-
-The script: starts Floci, builds the notifier Lambda zip, `terraform apply`s the scan
-targets + pipeline, runs the detector (writes `build/report.{json,md}`, exits 1 on orphans), and
-on orphans delivers the summary into SQS → Lambda → Slack.
-
-## CI (Jenkins)
-
-`Jenkinsfile` runs the same flow: provision → detect → on orphans, send a Slack alert in the
-`post` block (and archives `build/report.*`). Set `SLACK_BOT_TOKEN` / `SLACK_CHANNEL_ID` as
-Jenkins credentials for real delivery.
-
-## Testing
-
-```bash
-go test ./...      # unit tests for detector, alert, slack, sender, scanner, notifier, reactor
-```
-
-The Go logic is unit-tested without AWS (fake EC2/SQS clients, httptest server, fake Slack poster).
-Floci/Terraform are exercised by `scripts/run_local.sh`; CloudFormation is the primary AWS install
-target.
-
 ## Contributing
 
 Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
