@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 
 	"github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -18,12 +19,10 @@ import (
 	"github.com/teddymalhan/CloudReaper-Alerts/internal/notifier"
 )
 
-// slackCredentials is the JSON shape stored in Secrets Manager. CloudFormation writes the webhook
-// field; the legacy Terraform target still writes bot token + channel id.
+// slackCredentials is the JSON shape stored in Secrets Manager.
 type slackCredentials struct {
-	SlackWebhookURL string `json:"SLACK_WEBHOOK_URL"`
-	SlackBotToken   string `json:"SLACK_BOT_TOKEN"`
-	SlackChannelID  string `json:"SLACK_CHANNEL_ID"`
+	SlackBotToken  string `json:"SLACK_BOT_TOKEN"`
+	SlackChannelID string `json:"SLACK_CHANNEL_ID"`
 }
 
 // botClient adapts slack-go bot tokens to the notifier.SlackPoster interface.
@@ -34,16 +33,6 @@ func (c botClient) Post(ctx context.Context, channelID string, blocks []goslack.
 	return err
 }
 
-// webhookClient posts to a Slack incoming webhook; channelID is ignored because webhooks bind the
-// destination in Slack.
-type webhookClient struct{ url string }
-
-func (c webhookClient) Post(ctx context.Context, _ string, blocks []goslack.Block) error {
-	return goslack.PostWebhookContext(ctx, c.url, &goslack.WebhookMessage{
-		Blocks: &goslack.Blocks{BlockSet: blocks},
-	})
-}
-
 func main() {
 	ctx := context.Background()
 
@@ -52,12 +41,9 @@ func main() {
 		log.Fatalf("load slack credentials: %v", err)
 	}
 
-	handler := notifier.Handler{}
-	if creds.SlackWebhookURL != "" {
-		handler.Poster = webhookClient{url: creds.SlackWebhookURL}
-	} else {
-		handler.Poster = botClient{api: goslack.New(creds.SlackBotToken)}
-		handler.ChannelID = creds.SlackChannelID
+	handler := notifier.Handler{
+		Poster:    botClient{api: goslack.New(creds.SlackBotToken)},
+		ChannelID: creds.SlackChannelID,
 	}
 	lambda.Start(handler.Handle)
 }
@@ -85,12 +71,18 @@ func loadCredentials(ctx context.Context) (slackCredentials, error) {
 		return slackCredentials{}, fmt.Errorf("get secret %s: %w", secretName, err)
 	}
 
+	return parseCredentials(aws.ToString(out.SecretString))
+}
+
+func parseCredentials(secret string) (slackCredentials, error) {
 	var creds slackCredentials
-	if err := json.Unmarshal([]byte(aws.ToString(out.SecretString)), &creds); err != nil {
+	decoder := json.NewDecoder(strings.NewReader(secret))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&creds); err != nil {
 		return slackCredentials{}, fmt.Errorf("parse secret json: %w", err)
 	}
-	if creds.SlackWebhookURL == "" && (creds.SlackBotToken == "" || creds.SlackChannelID == "") {
-		return slackCredentials{}, fmt.Errorf("secret missing SLACK_WEBHOOK_URL or SLACK_BOT_TOKEN/SLACK_CHANNEL_ID")
+	if creds.SlackBotToken == "" || creds.SlackChannelID == "" {
+		return slackCredentials{}, fmt.Errorf("secret missing SLACK_BOT_TOKEN or SLACK_CHANNEL_ID")
 	}
 	return creds, nil
 }

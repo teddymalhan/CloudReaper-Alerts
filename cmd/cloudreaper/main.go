@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -19,14 +20,18 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	cfntypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 
 	cfn "github.com/teddymalhan/CloudReaper-Alerts/internal/cloudformation"
+	"github.com/teddymalhan/CloudReaper-Alerts/internal/onboarding"
 )
 
 var version = "dev"
@@ -55,6 +60,8 @@ func main() {
 
 	var err error
 	switch os.Args[1] {
+	case "onboard":
+		err = onboard(ctx, os.Args[2:])
 	case "install":
 		err = install(ctx, os.Args[2:])
 	case "status":
@@ -76,31 +83,68 @@ func main() {
 	}
 }
 
+type installOptions struct {
+	region            string
+	stackName         string
+	slackBotToken     string
+	slackChannelID    string
+	schedule          string
+	realtime          bool
+	lambdaArch        string
+	release           string
+	bucket            string
+	scannerZip        string
+	notifierZip       string
+	reactorZip        string
+	initialScan       bool
+	endpointURL       string
+	lambdaEndpointURL string
+}
+
 func install(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("install", flag.ExitOnError)
-	region := fs.String("region", envOr("AWS_REGION", "us-east-1"), "AWS region to deploy into")
-	stackName := fs.String("stack-name", "cloudreaper-alerts", "CloudFormation stack name")
-	slackWebhook := fs.String("slack-webhook", os.Getenv("SLACK_WEBHOOK_URL"), "Slack incoming webhook URL")
-	schedule := fs.String("schedule", "rate(15 minutes)", "EventBridge schedule expression")
-	realtime := fs.Bool("realtime", true, "enable CloudTrail/EventBridge near-real-time alerts")
-	lambdaArch := fs.String("lambda-arch", defaultLambdaArch(), "Lambda architecture: x86_64 or arm64")
-	release := fs.String("release", defaultRelease(), "GitHub release tag to download Lambda assets from")
-	bucket := fs.String("artifact-bucket", "", "S3 bucket for Lambda zips; default cloudreaper-alerts-<account>-<region>")
-	scannerZip := fs.String("scanner-zip", "", "local scanner Lambda zip instead of downloading release asset")
-	notifierZip := fs.String("notifier-zip", "", "local notifier Lambda zip instead of downloading release asset")
-	reactorZip := fs.String("reactor-zip", "", "local reactor Lambda zip instead of downloading release asset")
-	initialScan := fs.Bool("initial-scan", true, "invoke scanner after deploy and send a clean test alert if no orphans are found")
-	if err := fs.Parse(args); err != nil {
+	options, err := parseInstallOptions(args)
+	if err != nil {
 		return err
 	}
-	if *slackWebhook == "" {
-		return fmt.Errorf("set --slack-webhook or SLACK_WEBHOOK_URL")
-	}
-	if *lambdaArch != "x86_64" && *lambdaArch != "arm64" {
-		return fmt.Errorf("--lambda-arch must be x86_64 or arm64")
-	}
+	return installWithOptions(ctx, options)
+}
 
-	cfg, err := loadConfig(ctx, *region)
+func parseInstallOptions(args []string) (installOptions, error) {
+	options := installOptions{}
+	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&options.region, "region", envOr("AWS_REGION", "us-east-1"), "AWS region to deploy into")
+	fs.StringVar(&options.stackName, "stack-name", "cloudreaper-alerts", "CloudFormation stack name")
+	fs.StringVar(&options.slackBotToken, "slack-bot-token", os.Getenv("SLACK_BOT_TOKEN"), "Slack bot token")
+	fs.StringVar(&options.slackChannelID, "slack-channel-id", os.Getenv("SLACK_CHANNEL_ID"), "Slack channel ID")
+	fs.StringVar(&options.schedule, "schedule", "rate(15 minutes)", "EventBridge schedule expression")
+	fs.BoolVar(&options.realtime, "realtime", true, "enable CloudTrail/EventBridge near-real-time alerts")
+	fs.StringVar(&options.lambdaArch, "lambda-arch", defaultLambdaArch(), "Lambda architecture: x86_64 or arm64")
+	fs.StringVar(&options.release, "release", defaultRelease(), "GitHub release tag to download Lambda assets from")
+	fs.StringVar(&options.bucket, "artifact-bucket", "", "S3 bucket for Lambda zips; default cloudreaper-alerts-<account>-<region>")
+	fs.StringVar(&options.scannerZip, "scanner-zip", "", "local scanner Lambda zip instead of downloading release asset")
+	fs.StringVar(&options.notifierZip, "notifier-zip", "", "local notifier Lambda zip instead of downloading release asset")
+	fs.StringVar(&options.reactorZip, "reactor-zip", "", "local reactor Lambda zip instead of downloading release asset")
+	fs.BoolVar(&options.initialScan, "initial-scan", true, "invoke scanner after deploy and send a clean test alert if no orphans are found")
+	fs.StringVar(&options.endpointURL, "endpoint-url", os.Getenv("AWS_ENDPOINT_URL"), "AWS endpoint override (Floci/LocalStack)")
+	fs.StringVar(&options.lambdaEndpointURL, "lambda-endpoint-url", os.Getenv("AWS_LAMBDA_ENDPOINT_URL"), "AWS endpoint available from Lambda containers")
+	if err := fs.Parse(args); err != nil {
+		return installOptions{}, err
+	}
+	if options.slackBotToken == "" || options.slackChannelID == "" {
+		return installOptions{}, fmt.Errorf("--slack-bot-token and --slack-channel-id are required (or set SLACK_BOT_TOKEN and SLACK_CHANNEL_ID)")
+	}
+	if options.lambdaArch != "x86_64" && options.lambdaArch != "arm64" {
+		return installOptions{}, fmt.Errorf("--lambda-arch must be x86_64 or arm64")
+	}
+	if options.lambdaEndpointURL != "" && options.endpointURL == "" {
+		return installOptions{}, fmt.Errorf("--lambda-endpoint-url requires --endpoint-url")
+	}
+	return options, nil
+}
+
+func installWithOptions(ctx context.Context, options installOptions) error {
+	cfg, err := loadConfigWithEndpoint(ctx, options.region, options.endpointURL)
 	if err != nil {
 		return err
 	}
@@ -108,45 +152,193 @@ func install(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("resolve AWS account: %w", err)
 	}
-	if *bucket == "" {
-		*bucket = fmt.Sprintf("cloudreaper-alerts-%s-%s", accountID, *region)
+	if options.bucket == "" {
+		options.bucket = fmt.Sprintf("cloudreaper-alerts-%s-%s", accountID, options.region)
 	}
 
-	artifacts, err := prepareArtifacts(ctx, *release, *lambdaArch, *scannerZip, *notifierZip, *reactorZip)
+	artifacts, err := prepareArtifacts(ctx, options.release, options.lambdaArch, options.scannerZip, options.notifierZip, options.reactorZip)
 	if err != nil {
 		return err
 	}
-	if err := ensureBucket(ctx, cfg, *bucket, *region); err != nil {
+	if err := ensureBucket(ctx, cfg, options.bucket, options.region); err != nil {
 		return err
 	}
-	if err := uploadArtifacts(ctx, cfg, *bucket, artifacts); err != nil {
+	if err := uploadArtifacts(ctx, cfg, options.bucket, artifacts); err != nil {
 		return err
 	}
 
 	params := map[string]string{
 		"ProjectName":        projectName,
-		"SlackWebhookUrl":    *slackWebhook,
-		"ScanSchedule":       *schedule,
-		"EnableRealtime":     fmt.Sprintf("%t", *realtime),
-		"LambdaArchitecture": *lambdaArch,
-		"ScannerS3Bucket":    *bucket,
+		"SlackBotToken":      options.slackBotToken,
+		"SlackChannelId":     options.slackChannelID,
+		"ScanSchedule":       options.schedule,
+		"EnableRealtime":     fmt.Sprintf("%t", options.realtime),
+		"LambdaArchitecture": options.lambdaArch,
+		"ScannerS3Bucket":    options.bucket,
 		"ScannerS3Key":       artifacts["scanner"].key,
-		"NotifierS3Bucket":   *bucket,
+		"NotifierS3Bucket":   options.bucket,
 		"NotifierS3Key":      artifacts["notifier"].key,
-		"ReactorS3Bucket":    *bucket,
+		"ReactorS3Bucket":    options.bucket,
 		"ReactorS3Key":       artifacts["reactor"].key,
+		"AWSEndpointURL":     options.lambdaEndpointURL,
 	}
-	if err := deployStack(ctx, cfg, *stackName, params); err != nil {
+	if err := deployStack(ctx, cfg, options.stackName, params); err != nil {
 		return err
 	}
-	outs, err := stackOutputs(ctx, cfg, *stackName)
+	outs, err := stackOutputs(ctx, cfg, options.stackName)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("CloudReaper installed in %s account %s.\n", *region, accountID)
+	fmt.Printf("CloudReaper installed in %s account %s.\n", options.region, accountID)
 	printOutputs(outs)
-	if *initialScan {
+	if options.initialScan {
 		return invokeScanner(ctx, cfg, outs["ScannerFunctionName"], true)
+	}
+	return nil
+}
+
+type onboardingAWSResolver struct {
+	endpointURL string
+}
+
+func (resolver onboardingAWSResolver) AccountID(ctx context.Context) (string, error) {
+	cfg, err := loadConfigWithEndpoint(ctx, envOr("AWS_REGION", "us-east-1"), resolver.endpointURL)
+	if err != nil {
+		return "", err
+	}
+	return currentAccountID(ctx, cfg)
+}
+
+func (resolver onboardingAWSResolver) Regions(ctx context.Context) ([]string, error) {
+	cfg, err := loadConfigWithEndpoint(ctx, "us-east-1", resolver.endpointURL)
+	if err != nil {
+		return nil, err
+	}
+	output, err := ec2.NewFromConfig(cfg).DescribeRegions(ctx, &ec2.DescribeRegionsInput{})
+	if err != nil {
+		return nil, err
+	}
+	regions := make([]string, 0, len(output.Regions))
+	for _, region := range output.Regions {
+		if name := aws.ToString(region.RegionName); name != "" {
+			regions = append(regions, name)
+		}
+	}
+	return regions, nil
+}
+
+type onboardOptions struct {
+	floci             bool
+	endpointURL       string
+	lambdaEndpointURL string
+}
+
+func parseOnboardOptions(args []string) (onboardOptions, error) {
+	options := onboardOptions{}
+	fs := flag.NewFlagSet("onboard", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.BoolVar(&options.floci, "floci", false, "deploy to a local Floci gateway")
+	fs.StringVar(&options.endpointURL, "floci-endpoint", envOr("AWS_ENDPOINT_URL", "http://localhost:4566"), "Floci gateway URL")
+	fs.StringVar(&options.lambdaEndpointURL, "floci-lambda-endpoint", envOr("AWS_LAMBDA_ENDPOINT_URL", "http://floci:4566"), "Floci gateway URL from Lambda containers")
+	if err := fs.Parse(args); err != nil {
+		return onboardOptions{}, err
+	}
+	if fs.NArg() != 0 {
+		return onboardOptions{}, fmt.Errorf("onboard does not accept positional arguments")
+	}
+	usedFlociEndpoint := false
+	fs.Visit(func(visited *flag.Flag) {
+		usedFlociEndpoint = usedFlociEndpoint || visited.Name == "floci-endpoint" || visited.Name == "floci-lambda-endpoint"
+	})
+	if !options.floci && usedFlociEndpoint {
+		return onboardOptions{}, fmt.Errorf("--floci-endpoint and --floci-lambda-endpoint require --floci")
+	}
+	return options, nil
+}
+
+func onboard(ctx context.Context, args []string) error {
+	options, err := parseOnboardOptions(args)
+	if err != nil {
+		return err
+	}
+	endpointURL, lambdaEndpointURL := "", ""
+	defaults := onboarding.Defaults{Realtime: true, InitialScan: true}
+	if options.floci {
+		endpointURL, lambdaEndpointURL = options.endpointURL, options.lambdaEndpointURL
+		defaults.Realtime = false
+		fmt.Printf("Floci demo mode: deploying through %s. Real-time events are disabled because Floci does not support CloudTrail. Use a real Slack bot token to receive the initial-scan alert.\n", endpointURL)
+	}
+	result, err := onboarding.RunWithDefaults(ctx, onboardingAWSResolver{endpointURL: endpointURL}, onboarding.NewSlackVerifier(nil, ""), defaults)
+	if errors.Is(err, onboarding.ErrCancelled) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("run onboarding: %w", err)
+	}
+	localArtifacts := installOptions{}
+	if options.floci {
+		if err := resetFlociDeployment(ctx, result.Region, endpointURL); err != nil {
+			return err
+		}
+		if err := buildLocalLambdaArtifacts(ctx); err != nil {
+			return err
+		}
+		localArtifacts = installOptions{
+			scannerZip:  "terraform/build/scanner.zip",
+			notifierZip: "terraform/build/notifier.zip",
+			reactorZip:  "terraform/build/reactor.zip",
+		}
+	}
+	return installWithOptions(ctx, installOptions{
+		region:            result.Region,
+		stackName:         "cloudreaper-alerts",
+		slackBotToken:     result.SlackBotToken,
+		slackChannelID:    result.SlackChannelID,
+		schedule:          result.Schedule,
+		realtime:          result.Realtime,
+		lambdaArch:        defaultLambdaArch(),
+		release:           defaultRelease(),
+		initialScan:       result.InitialScan,
+		endpointURL:       endpointURL,
+		lambdaEndpointURL: lambdaEndpointURL,
+		scannerZip:        localArtifacts.scannerZip,
+		notifierZip:       localArtifacts.notifierZip,
+		reactorZip:        localArtifacts.reactorZip,
+	})
+}
+
+func buildLocalLambdaArtifacts(ctx context.Context) error {
+	command := exec.CommandContext(ctx, "make", "lambdas")
+	command.Stdout = os.Stdout
+	command.Stderr = os.Stderr
+	if err := command.Run(); err != nil {
+		return fmt.Errorf("build local Lambda artifacts: %w", err)
+	}
+	return nil
+}
+
+func resetFlociDeployment(ctx context.Context, region, endpointURL string) error {
+	cfg, err := loadConfigWithEndpoint(ctx, region, endpointURL)
+	if err != nil {
+		return err
+	}
+	stackName := "cloudreaper-alerts"
+	stackClient := cloudformation.NewFromConfig(cfg)
+	if _, err := stackClient.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String(stackName)}); err == nil {
+		fmt.Printf("Resetting existing Floci stack %s...\n", stackName)
+		if _, err := stackClient.DeleteStack(ctx, &cloudformation.DeleteStackInput{StackName: aws.String(stackName)}); err != nil {
+			return fmt.Errorf("delete existing Floci stack: %w", err)
+		}
+		if err := cloudformation.NewStackDeleteCompleteWaiter(stackClient).Wait(ctx, &cloudformation.DescribeStacksInput{StackName: aws.String(stackName)}, 2*time.Minute); err != nil {
+			return fmt.Errorf("wait for existing Floci stack deletion: %w", err)
+		}
+	}
+	_, err = secretsmanager.NewFromConfig(cfg).DeleteSecret(ctx, &secretsmanager.DeleteSecretInput{
+		SecretId:                   aws.String(projectName + "/slack-webhook"),
+		ForceDeleteWithoutRecovery: aws.Bool(true),
+	})
+	if err != nil {
+		return fmt.Errorf("reset Floci Slack secret: %w", err)
 	}
 	return nil
 }
@@ -262,7 +454,7 @@ func downloadAsset(ctx context.Context, release, name string) (string, error) {
 }
 
 func ensureBucket(ctx context.Context, cfg aws.Config, bucket, region string) error {
-	client := s3.NewFromConfig(cfg)
+	client := newS3Client(cfg)
 	_, err := client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)})
 	if err == nil {
 		return nil
@@ -278,7 +470,7 @@ func ensureBucket(ctx context.Context, cfg aws.Config, bucket, region string) er
 }
 
 func uploadArtifacts(ctx context.Context, cfg aws.Config, bucket string, artifacts map[string]artifact) error {
-	client := s3.NewFromConfig(cfg)
+	client := newS3Client(cfg)
 	for _, a := range artifacts {
 		data, err := os.ReadFile(a.path)
 		if err != nil {
@@ -296,6 +488,15 @@ func uploadArtifacts(ctx context.Context, cfg aws.Config, bucket string, artifac
 		fmt.Printf("Uploaded s3://%s/%s\n", bucket, a.key)
 	}
 	return nil
+}
+
+func newS3Client(cfg aws.Config) *s3.Client {
+	if cfg.BaseEndpoint != nil {
+		return s3.NewFromConfig(cfg, func(options *s3.Options) {
+			options.UsePathStyle = true
+		})
+	}
+	return s3.NewFromConfig(cfg)
 }
 
 func deployStack(ctx context.Context, cfg aws.Config, stackName string, params map[string]string) error {
@@ -377,7 +578,18 @@ func invokeScanner(ctx context.Context, cfg aws.Config, functionName string, sen
 }
 
 func loadConfig(ctx context.Context, region string) (aws.Config, error) {
-	return config.LoadDefaultConfig(ctx, config.WithRegion(region))
+	return loadConfigWithEndpoint(ctx, region, os.Getenv("AWS_ENDPOINT_URL"))
+}
+
+func loadConfigWithEndpoint(ctx context.Context, region, endpointURL string) (aws.Config, error) {
+	options := []func(*config.LoadOptions) error{config.WithRegion(region)}
+	if endpointURL != "" {
+		options = append(options,
+			config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test", "test", "")),
+			config.WithBaseEndpoint(endpointURL),
+		)
+	}
+	return config.LoadDefaultConfig(ctx, options...)
 }
 
 func currentAccountID(ctx context.Context, cfg aws.Config) (string, error) {
@@ -419,7 +631,8 @@ func envOr(key, def string) string {
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `Usage:
-  cloudreaper install --slack-webhook URL [--region us-east-1]
+  cloudreaper onboard [--floci]
+  cloudreaper install --slack-bot-token TOKEN --slack-channel-id CHANNEL_ID [--region us-east-1]
   cloudreaper status [--region us-east-1]
   cloudreaper scan-now [--region us-east-1]
   cloudreaper test-alert [--region us-east-1]

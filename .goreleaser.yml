@@ -93,17 +93,21 @@ archives:
     name_template: "{{ .ProjectName }}_reactor_lambda_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     formats: [zip]
 
-homebrew_casks:
+brews:
   - name: cloudreaper
     ids: [cloudreaper-archive]
-    binaries: [cloudreaper]
     repository:
       owner: teddymalhan
       name: homebrew-tap
       token: "{{ .Env.TAP_GITHUB_TOKEN }}"
-    directory: Casks
+    directory: Formula
     homepage: "https://github.com/teddymalhan/CloudReaper-Alerts"
     description: "AWS-native orphan resource alerts delivered to Slack"
+    license: MIT
+    install: |
+      bin.install "cloudreaper"
+    test: |
+      system "#{bin}/cloudreaper", "version"
 
 checksum:
   name_template: "checksums.txt"

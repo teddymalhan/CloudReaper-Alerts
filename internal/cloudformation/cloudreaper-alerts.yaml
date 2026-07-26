@@ -5,9 +5,12 @@ Parameters:
   ProjectName:
     Type: String
     Default: cloudreaper
-  SlackWebhookUrl:
+  SlackBotToken:
     Type: String
     NoEcho: true
+    MinLength: 1
+  SlackChannelId:
+    Type: String
     MinLength: 1
   ScanSchedule:
     Type: String
@@ -32,6 +35,9 @@ Parameters:
     Type: String
   ReactorS3Key:
     Type: String
+  AWSEndpointURL:
+    Type: String
+    Default: ''
 
 Conditions:
   RealtimeEnabled: !Equals [!Ref EnableRealtime, 'true']
@@ -62,7 +68,7 @@ Resources:
     Type: AWS::SecretsManager::Secret
     Properties:
       Name: !Sub '${ProjectName}/slack-webhook'
-      SecretString: !Sub '{"SLACK_WEBHOOK_URL":"${SlackWebhookUrl}"}'
+      SecretString: !Sub '{"SLACK_BOT_TOKEN":"${SlackBotToken}","SLACK_CHANNEL_ID":"${SlackChannelId}"}'
       Tags:
         - Key: Project
           Value: !Ref ProjectName
@@ -117,6 +123,7 @@ Resources:
       Environment:
         Variables:
           SECRET_NAME: !Ref SlackSecret
+          AWS_ENDPOINT_URL: !Ref AWSEndpointURL
       Tags:
         - Key: Project
           Value: !Ref ProjectName
@@ -180,6 +187,7 @@ Resources:
         Variables:
           QUEUE_URL: !Ref MainQueue
           ACCOUNT_ID: !Ref AWS::AccountId
+          AWS_ENDPOINT_URL: !Ref AWSEndpointURL
       Tags:
         - Key: Project
           Value: !Ref ProjectName
@@ -307,6 +315,7 @@ Resources:
         Variables:
           QUEUE_URL: !Ref MainQueue
           ACCOUNT_ID: !Ref AWS::AccountId
+          AWS_ENDPOINT_URL: !Ref AWSEndpointURL
       Tags:
         - Key: Project
           Value: !Ref ProjectName
