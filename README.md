@@ -15,6 +15,13 @@ resource alerts into your AWS account, then posts findings to Slack through SQS-
 </p>
 
 
+## Demo
+
+
+https://github.com/user-attachments/assets/28a0de72-1484-4c50-b7d8-66857598232a
+
+
+
 ## Architecture
 
 <img width="2314" height="2091" alt="My First Board (3)" src="https://github.com/user-attachments/assets/e073ef5b-9284-4832-b46a-b8b6a290293e" />
